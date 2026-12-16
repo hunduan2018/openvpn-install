@@ -88,8 +88,12 @@ if [[ ! -e /etc/openvpn/server/server.conf ]]; then
 	if ! hash wget 2>/dev/null && ! hash curl 2>/dev/null; then
 		echo "Wget is required to use this installer."
 		read -n1 -r -p "Press any key to install Wget and continue..."
-		apt-get update
-		apt-get install -y wget
+		if [[ "$os" == "debian" || "$os" == "ubuntu" ]]; then
+			apt-get update
+			apt-get install -y wget
+		else
+			dnf install -y wget
+		fi
 	fi
 	clear
 	echo 'Welcome to this OpenVPN road warrior installer!'
@@ -102,15 +106,15 @@ if [[ ! -e /etc/openvpn/server/server.conf ]]; then
 		echo "Which IPv4 address should be used?"
 		ip -4 addr | grep inet | grep -vE '127(\.[0-9]{1,3}){3}' | cut -d '/' -f 1 | grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}' | nl -s ') '
 		read -p "IPv4 address [1]: " ip_number
-		until [[ -z "$ip_number" || "$ip_number" =~ ^[0-9]+$ && "$ip_number" -le "$number_of_ip" ]]; do
+		until [[ -z "$ip_number" || "$ip_number" =~ ^[1-9][0-9]*$ && "$ip_number" -le "$number_of_ip" ]]; do
 			echo "$ip_number: invalid selection."
 			read -p "IPv4 address [1]: " ip_number
 		done
 		[[ -z "$ip_number" ]] && ip_number="1"
 		ip=$(ip -4 addr | grep inet | grep -vE '127(\.[0-9]{1,3}){3}' | cut -d '/' -f 1 | grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}' | sed -n "$ip_number"p)
 	fi
-	# If $ip is a private IP address, the server must be behind NAT
-	if echo "$ip" | grep -qE '^(10\.|172\.1[6789]\.|172\.2[0-9]\.|172\.3[01]\.|192\.168)'; then
+	# If $ip is a private or CGNAT (100.64.0.0/10) IP address, the server must be behind NAT
+	if echo "$ip" | grep -qE '^(10\.|172\.1[6789]\.|172\.2[0-9]\.|172\.3[01]\.|192\.168|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.)'; then
 		echo
 		echo "This server is behind NAT. What is the public IPv4 address or hostname?"
 		# Get public IP and sanitize with grep
@@ -134,7 +138,7 @@ if [[ ! -e /etc/openvpn/server/server.conf ]]; then
 		echo "Which IPv6 address should be used?"
 		ip -6 addr | grep 'inet6 [23]' | cut -d '/' -f 1 | grep -oE '([0-9a-fA-F]{0,4}:){1,7}[0-9a-fA-F]{0,4}' | nl -s ') '
 		read -p "IPv6 address [1]: " ip6_number
-		until [[ -z "$ip6_number" || "$ip6_number" =~ ^[0-9]+$ && "$ip6_number" -le "$number_of_ip6" ]]; do
+		until [[ -z "$ip6_number" || "$ip6_number" =~ ^[1-9][0-9]*$ && "$ip6_number" -le "$number_of_ip6" ]]; do
 			echo "$ip6_number: invalid selection."
 			read -p "IPv6 address [1]: " ip6_number
 		done
@@ -161,12 +165,46 @@ if [[ ! -e /etc/openvpn/server/server.conf ]]; then
 	echo
 	echo "What port should OpenVPN listen on?"
 	read -p "Port [1194]: " port
-	until [[ -z "$port" || "$port" =~ ^[0-9]+$ && "$port" -le 65535 ]]; do
+	until [[ -z "$port" || "$port" =~ ^[1-9][0-9]*$ && "$port" -le 65535 ]]; do
 		echo "$port: invalid port."
 		read -p "Port [1194]: " port
 	done
 	[[ -z "$port" ]] && port="1194"
+	# UDP is often throttled or blocked on restrictive networks. A second OpenVPN
+	# instance listening on TCP lets clients fall back to it automatically
+	if [[ "$protocol" = "udp" ]]; then
+		echo
+		echo "Enable a TCP fallback for networks where UDP is throttled or blocked?"
+		echo "Clients will switch to it automatically when UDP fails."
+		read -p "TCP fallback [Y/n]: " tcp_fallback
+		until [[ "$tcp_fallback" =~ ^[yYnN]?$ ]]; do
+			echo "$tcp_fallback: invalid selection."
+			read -p "TCP fallback [Y/n]: " tcp_fallback
+		done
+		if [[ ! "$tcp_fallback" =~ ^[nN]$ ]]; then
+			echo
+			echo "What TCP port should the fallback listen on?"
+			read -p "Port [443]: " tcp_port
+			[[ -z "$tcp_port" ]] && tcp_port="443"
+			until [[ "$tcp_port" =~ ^[1-9][0-9]*$ && "$tcp_port" -le 65535 ]] && ! ss -Hltn "sport = :$tcp_port" | grep -q .; do
+				if [[ "$tcp_port" =~ ^[1-9][0-9]*$ && "$tcp_port" -le 65535 ]]; then
+					echo "TCP port $tcp_port is already in use."
+				else
+					echo "$tcp_port: invalid port."
+				fi
+				read -p "Port [443]: " tcp_port
+				[[ -z "$tcp_port" ]] && tcp_port="443"
+			done
+		fi
+	fi
 	echo
+	# Obtain the system resolvers. Loopback addresses (systemd-resolved, dnsmasq,
+	# unbound...) are skipped because they are unreachable from the clients
+	system_dns=$(grep -s '^nameserver' /etc/resolv.conf | grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}' | grep -v '^127\.')
+	# Needed for systems running systemd-resolved
+	if [[ -z "$system_dns" && -e /run/systemd/resolve/resolv.conf ]]; then
+		system_dns=$(grep '^nameserver' /run/systemd/resolve/resolv.conf | grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}' | grep -v '^127\.')
+	fi
 	echo "Select a DNS server for the clients:"
 	echo "   1) Default system resolvers"
 	echo "   2) Google"
@@ -177,8 +215,12 @@ if [[ ! -e /etc/openvpn/server/server.conf ]]; then
 	echo "   7) AdGuard"
 	echo "   8) Specify custom resolvers"
 	read -p "DNS server [1]: " dns
-	until [[ -z "$dns" || "$dns" =~ ^[1-8]$ ]]; do
-		echo "$dns: invalid selection."
+	until [[ ( -z "$dns" || "$dns" =~ ^[1-8]$ ) && ( -n "$system_dns" || "$dns" =~ ^[2-8]$ ) ]]; do
+		if [[ -z "$dns" || "$dns" = "1" ]]; then
+			echo "No usable system resolvers were found. Select another option."
+		else
+			echo "$dns: invalid selection."
+		fi
 		read -p "DNS server [1]: " dns
 	done
 	# If the user selected custom resolvers, we deal with that here
@@ -230,6 +272,10 @@ if [[ ! -e /etc/openvpn/server/server.conf ]]; then
 		mkdir /etc/systemd/system/openvpn-server@server.service.d/ 2>/dev/null
 		echo "[Service]
 LimitNPROC=infinity" > /etc/systemd/system/openvpn-server@server.service.d/disable-limitnproc.conf
+		if [[ -n "$tcp_port" ]]; then
+			mkdir /etc/systemd/system/openvpn-server@server-tcp.service.d/ 2>/dev/null
+			cp /etc/systemd/system/openvpn-server@server.service.d/disable-limitnproc.conf /etc/systemd/system/openvpn-server@server-tcp.service.d/
+		fi
 	fi
 	if [[ "$os" = "debian" || "$os" = "ubuntu" ]]; then
 		apt-get update
@@ -248,7 +294,13 @@ LimitNPROC=infinity" > /etc/systemd/system/openvpn-server@server.service.d/disab
 	# Get easy-rsa
 	easy_rsa_url='https://github.com/OpenVPN/easy-rsa/releases/download/v3.2.7/EasyRSA-3.2.7.tgz'
 	mkdir -p /etc/openvpn/server/easy-rsa/
-	{ wget -qO- "$easy_rsa_url" 2>/dev/null || curl -sL "$easy_rsa_url" ; } | tar xz -C /etc/openvpn/server/easy-rsa/ --strip-components 1
+	if ! { wget -T 30 -t 1 -qO- "$easy_rsa_url" 2>/dev/null || curl --connect-timeout 30 -m 300 -sfL "$easy_rsa_url" ; } | tar xz -C /etc/openvpn/server/easy-rsa/ --strip-components 1 || [[ ! -x /etc/openvpn/server/easy-rsa/easyrsa ]]; then
+		rm -rf /etc/openvpn/server/easy-rsa/
+		echo
+		echo "Failed to download easy-rsa from $easy_rsa_url"
+		echo "Check the network connection of this server and run the installer again."
+		exit 1
+	fi
 	chown -R root:root /etc/openvpn/server/easy-rsa/
 	cd /etc/openvpn/server/easy-rsa/
 	# Create the PKI, set up the CA and create TLS key
@@ -301,16 +353,8 @@ server 10.8.0.0 255.255.255.0" > /etc/openvpn/server/server.conf
 	# DNS
 	case "$dns" in
 		1|"")
-			# Locate the proper resolv.conf
-			# Needed for systems running systemd-resolved
-			if grep '^nameserver' "/etc/resolv.conf" | grep -qv '127.0.0.53' ; then
-				resolv_conf="/etc/resolv.conf"
-			else
-				resolv_conf="/run/systemd/resolve/resolv.conf"
-			fi
-			# Obtain the resolvers from resolv.conf and use them for OpenVPN
-			grep -v '^#\|^;' "$resolv_conf" | grep '^nameserver' | grep -v '127.0.0.53' | grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}' | while read line; do
-				echo "push \"dhcp-option DNS $line\"" >> /etc/openvpn/server/server.conf
+			for dns_ip in $system_dns; do
+				echo "push \"dhcp-option DNS $dns_ip\"" >> /etc/openvpn/server/server.conf
 			done
 		;;
 		2)
@@ -344,7 +388,10 @@ server 10.8.0.0 255.255.255.0" > /etc/openvpn/server/server.conf
 		;;
 	esac
 	echo 'push "block-outside-dns"' >> /etc/openvpn/server/server.conf
-	echo "keepalive 10 120
+	# Clients detect a dead link (and fall back to TCP, if enabled) after 60 seconds
+	# mssfix avoids stalls on paths with a reduced MTU (PPPoE, mobile networks...)
+	echo "keepalive 10 60
+mssfix 1360
 user nobody
 group $group_name
 persist-key
@@ -353,6 +400,17 @@ verb 3
 crl-verify crl.pem" >> /etc/openvpn/server/server.conf
 	if [[ "$protocol" = "udp" ]]; then
 		echo "explicit-exit-notify" >> /etc/openvpn/server/server.conf
+	fi
+	# The TCP fallback instance shares the PKI and settings with the main one, but
+	# needs its own port, subnets and pool file
+	if [[ -n "$tcp_port" ]]; then
+		sed -e "s/^port .*/port $tcp_port/" \
+			-e 's/^proto .*/proto tcp/' \
+			-e 's/^server 10\.8\.0\.0 /server 10.9.0.0 /' \
+			-e 's/^server-ipv6 fddd:1194:1194:1194::/server-ipv6 fddd:1194:1194:1195::/' \
+			-e 's/^ifconfig-pool-persist .*/ifconfig-pool-persist ipp-tcp.txt/' \
+			-e '/^explicit-exit-notify/d' \
+			/etc/openvpn/server/server.conf > /etc/openvpn/server/server-tcp.conf
 	fi
 	# Enable net.ipv4.ip_forward for the system
 	echo 'net.ipv4.ip_forward=1' > /etc/sysctl.d/99-openvpn-forward.conf
@@ -381,6 +439,20 @@ crl-verify crl.pem" >> /etc/openvpn/server/server.conf
 			firewall-cmd --permanent --zone=trusted --add-source=fddd:1194:1194:1194::/64
 			firewall-cmd --direct --add-rule ipv6 nat POSTROUTING 0 -s fddd:1194:1194:1194::/64 ! -d fddd:1194:1194:1194::/64 -j SNAT --to "$ip6"
 			firewall-cmd --permanent --direct --add-rule ipv6 nat POSTROUTING 0 -s fddd:1194:1194:1194::/64 ! -d fddd:1194:1194:1194::/64 -j SNAT --to "$ip6"
+		fi
+		if [[ -n "$tcp_port" ]]; then
+			firewall-cmd --add-port="$tcp_port"/tcp
+			firewall-cmd --zone=trusted --add-source=10.9.0.0/24
+			firewall-cmd --permanent --add-port="$tcp_port"/tcp
+			firewall-cmd --permanent --zone=trusted --add-source=10.9.0.0/24
+			firewall-cmd --direct --add-rule ipv4 nat POSTROUTING 0 -s 10.9.0.0/24 ! -d 10.9.0.0/24 -j SNAT --to "$ip"
+			firewall-cmd --permanent --direct --add-rule ipv4 nat POSTROUTING 0 -s 10.9.0.0/24 ! -d 10.9.0.0/24 -j SNAT --to "$ip"
+			if [[ -n "$ip6" ]]; then
+				firewall-cmd --zone=trusted --add-source=fddd:1194:1194:1195::/64
+				firewall-cmd --permanent --zone=trusted --add-source=fddd:1194:1194:1195::/64
+				firewall-cmd --direct --add-rule ipv6 nat POSTROUTING 0 -s fddd:1194:1194:1195::/64 ! -d fddd:1194:1194:1195::/64 -j SNAT --to "$ip6"
+				firewall-cmd --permanent --direct --add-rule ipv6 nat POSTROUTING 0 -s fddd:1194:1194:1195::/64 ! -d fddd:1194:1194:1195::/64 -j SNAT --to "$ip6"
+			fi
 		fi
 	else
 		# Create a service to set up persistent iptables rules
@@ -413,26 +485,52 @@ ExecStop=$ip6tables_path -w 5 -t nat -D POSTROUTING -s fddd:1194:1194:1194::/64 
 ExecStop=$ip6tables_path -w 5 -D FORWARD -s fddd:1194:1194:1194::/64 -j ACCEPT
 ExecStop=$ip6tables_path -w 5 -D FORWARD -m state --state RELATED,ESTABLISHED -j ACCEPT" >> /etc/systemd/system/openvpn-iptables.service
 		fi
+		if [[ -n "$tcp_port" ]]; then
+			echo "ExecStart=$iptables_path -w 5 -t nat -A POSTROUTING -s 10.9.0.0/24 ! -d 10.9.0.0/24 -j SNAT --to $ip
+ExecStart=$iptables_path -w 5 -I INPUT -p tcp --dport $tcp_port -j ACCEPT
+ExecStart=$iptables_path -w 5 -I FORWARD -s 10.9.0.0/24 -j ACCEPT
+ExecStop=$iptables_path -w 5 -t nat -D POSTROUTING -s 10.9.0.0/24 ! -d 10.9.0.0/24 -j SNAT --to $ip
+ExecStop=$iptables_path -w 5 -D INPUT -p tcp --dport $tcp_port -j ACCEPT
+ExecStop=$iptables_path -w 5 -D FORWARD -s 10.9.0.0/24 -j ACCEPT" >> /etc/systemd/system/openvpn-iptables.service
+			if [[ -n "$ip6" ]]; then
+				echo "ExecStart=$ip6tables_path -w 5 -t nat -A POSTROUTING -s fddd:1194:1194:1195::/64 ! -d fddd:1194:1194:1195::/64 -j SNAT --to $ip6
+ExecStart=$ip6tables_path -w 5 -I FORWARD -s fddd:1194:1194:1195::/64 -j ACCEPT
+ExecStop=$ip6tables_path -w 5 -t nat -D POSTROUTING -s fddd:1194:1194:1195::/64 ! -d fddd:1194:1194:1195::/64 -j SNAT --to $ip6
+ExecStop=$ip6tables_path -w 5 -D FORWARD -s fddd:1194:1194:1195::/64 -j ACCEPT" >> /etc/systemd/system/openvpn-iptables.service
+			fi
+		fi
 		echo "RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target" >> /etc/systemd/system/openvpn-iptables.service
 		systemctl enable --now openvpn-iptables.service
 	fi
 	# If SELinux is enabled and a custom port was selected, we need this
-	if sestatus 2>/dev/null | grep "Current mode" | grep -q "enforcing" && [[ "$port" != 1194 ]]; then
+	if sestatus 2>/dev/null | grep "Current mode" | grep -q "enforcing" && [[ "$port" != 1194 || -n "$tcp_port" && "$tcp_port" != 1194 ]]; then
 		# Install semanage if not already present
 		if ! hash semanage 2>/dev/null; then
 				dnf install -y policycoreutils-python-utils
 		fi
-		semanage port -a -t openvpn_port_t -p "$protocol" "$port"
+		# Ports already defined in the policy (e.g. 443 as http_port_t) need -m instead of -a
+		if [[ "$port" != 1194 ]]; then
+			semanage port -a -t openvpn_port_t -p "$protocol" "$port" 2>/dev/null || semanage port -m -t openvpn_port_t -p "$protocol" "$port"
+		fi
+		if [[ -n "$tcp_port" && "$tcp_port" != 1194 ]]; then
+			semanage port -a -t openvpn_port_t -p tcp "$tcp_port" 2>/dev/null || semanage port -m -t openvpn_port_t -p tcp "$tcp_port"
+		fi
 	fi
 	# If the server is behind NAT, use the correct IP address
 	[[ -n "$public_ip" ]] && ip="$public_ip"
 	# client-common.txt is created so we have a template to add further users later
+	# Remotes are tried in order: if the UDP server does not answer within
+	# server-poll-timeout, or the link dies (ping-restart), the client moves on to TCP
 	echo "client
 dev tun
-proto $protocol
-remote $ip $port
+remote $ip $port $protocol" > /etc/openvpn/server/client-common.txt
+	if [[ -n "$tcp_port" ]]; then
+		echo "remote $ip $tcp_port tcp" >> /etc/openvpn/server/client-common.txt
+	fi
+	echo "server-poll-timeout 10
+connect-retry 2 30
 resolv-retry infinite
 nobind
 persist-key
@@ -440,11 +538,16 @@ persist-tun
 remote-cert-tls server
 auth SHA512
 ignore-unknown-option block-outside-dns
-verb 3" > /etc/openvpn/server/client-common.txt
+verb 3" >> /etc/openvpn/server/client-common.txt
 	# Enable and start the OpenVPN service
 	systemctl enable --now openvpn-server@server.service
+	if [[ -n "$tcp_port" ]]; then
+		systemctl enable --now openvpn-server@server-tcp.service
+	fi
 	# Build the $client.ovpn file, stripping comments from easy-rsa in the process
+	# The file contains the client's private key, so keep it private
 	grep -vh '^#' /etc/openvpn/server/client-common.txt /etc/openvpn/server/easy-rsa/pki/inline/private/"$client".inline > "$script_dir"/"$client".ovpn
+	chmod 600 "$script_dir"/"$client".ovpn
 	echo
 	echo "Finished!"
 	echo
@@ -458,9 +561,10 @@ else
 	echo "   1) Add a new client"
 	echo "   2) Revoke an existing client"
 	echo "   3) Remove OpenVPN"
-	echo "   4) Exit"
+	echo "   4) Enable TCP fallback"
+	echo "   5) Exit"
 	read -p "Option: " option
-	until [[ "$option" =~ ^[1-4]$ ]]; do
+	until [[ "$option" =~ ^[1-5]$ ]]; do
 		echo "$option: invalid selection."
 		read -p "Option: " option
 	done
@@ -478,7 +582,9 @@ else
 			cd /etc/openvpn/server/easy-rsa/
 			./easyrsa --batch --days=3650 build-client-full "$client" nopass
 			# Build the $client.ovpn file, stripping comments from easy-rsa in the process
+			# The file contains the client's private key, so keep it private
 			grep -vh '^#' /etc/openvpn/server/client-common.txt /etc/openvpn/server/easy-rsa/pki/inline/private/"$client".inline > "$script_dir"/"$client".ovpn
+			chmod 600 "$script_dir"/"$client".ovpn
 			echo
 			echo "$client added. Configuration available in:" "$script_dir"/"$client.ovpn"
 			exit
@@ -496,7 +602,7 @@ else
 			echo "Select the client to revoke:"
 			tail -n +2 /etc/openvpn/server/easy-rsa/pki/index.txt | grep "^V" | cut -d '=' -f 2 | nl -s ') '
 			read -p "Client: " client_number
-			until [[ "$client_number" =~ ^[0-9]+$ && "$client_number" -le "$number_of_clients" ]]; do
+			until [[ "$client_number" =~ ^[1-9][0-9]*$ && "$client_number" -le "$number_of_clients" ]]; do
 				echo "$client_number: invalid selection."
 				read -p "Client: " client_number
 			done
@@ -514,6 +620,9 @@ else
 				rm -f /etc/openvpn/server/crl.pem
 				rm -f /etc/openvpn/server/easy-rsa/pki/reqs/"$client".req
 				rm -f /etc/openvpn/server/easy-rsa/pki/private/"$client".key
+				# These also contain the private key of the revoked client
+				rm -f /etc/openvpn/server/easy-rsa/pki/inline/private/"$client".inline
+				rm -f "$script_dir"/"$client".ovpn
 				cp /etc/openvpn/server/easy-rsa/pki/crl.pem /etc/openvpn/server/crl.pem
 				# CRL is read with each client connection, when OpenVPN is dropped to nobody
 				chown nobody:"$group_name" /etc/openvpn/server/crl.pem
@@ -535,6 +644,8 @@ else
 			if [[ "$remove" =~ ^[yY]$ ]]; then
 				port=$(grep '^port ' /etc/openvpn/server/server.conf | cut -d " " -f 2)
 				protocol=$(grep '^proto ' /etc/openvpn/server/server.conf | cut -d " " -f 2)
+				# Port of the TCP fallback, if it was enabled
+				tcp_port=$(grep -s '^port ' /etc/openvpn/server/server-tcp.conf | cut -d " " -f 2)
 				if systemctl is-active --quiet firewalld.service; then
 					ip=$(firewall-cmd --direct --get-rules ipv4 nat POSTROUTING | grep '\-s 10.8.0.0/24 '"'"'!'"'"' -d 10.8.0.0/24' | grep -oE '[^ ]+$')
 					# Using both permanent and not permanent rules to avoid a firewalld reload.
@@ -551,15 +662,38 @@ else
 						firewall-cmd --direct --remove-rule ipv6 nat POSTROUTING 0 -s fddd:1194:1194:1194::/64 ! -d fddd:1194:1194:1194::/64 -j SNAT --to "$ip6"
 						firewall-cmd --permanent --direct --remove-rule ipv6 nat POSTROUTING 0 -s fddd:1194:1194:1194::/64 ! -d fddd:1194:1194:1194::/64 -j SNAT --to "$ip6"
 					fi
+					if [[ -n "$tcp_port" ]]; then
+						firewall-cmd --remove-port="$tcp_port"/tcp
+						firewall-cmd --zone=trusted --remove-source=10.9.0.0/24
+						firewall-cmd --permanent --remove-port="$tcp_port"/tcp
+						firewall-cmd --permanent --zone=trusted --remove-source=10.9.0.0/24
+						firewall-cmd --direct --remove-rule ipv4 nat POSTROUTING 0 -s 10.9.0.0/24 ! -d 10.9.0.0/24 -j SNAT --to "$ip"
+						firewall-cmd --permanent --direct --remove-rule ipv4 nat POSTROUTING 0 -s 10.9.0.0/24 ! -d 10.9.0.0/24 -j SNAT --to "$ip"
+						if grep -qs "server-ipv6" /etc/openvpn/server/server-tcp.conf; then
+							firewall-cmd --zone=trusted --remove-source=fddd:1194:1194:1195::/64
+							firewall-cmd --permanent --zone=trusted --remove-source=fddd:1194:1194:1195::/64
+							firewall-cmd --direct --remove-rule ipv6 nat POSTROUTING 0 -s fddd:1194:1194:1195::/64 ! -d fddd:1194:1194:1195::/64 -j SNAT --to "$ip6"
+							firewall-cmd --permanent --direct --remove-rule ipv6 nat POSTROUTING 0 -s fddd:1194:1194:1195::/64 ! -d fddd:1194:1194:1195::/64 -j SNAT --to "$ip6"
+						fi
+					fi
 				else
 					systemctl disable --now openvpn-iptables.service
 					rm -f /etc/systemd/system/openvpn-iptables.service
 				fi
-				if sestatus 2>/dev/null | grep "Current mode" | grep -q "enforcing" && [[ "$port" != 1194 ]]; then
-					semanage port -d -t openvpn_port_t -p "$protocol" "$port"
+				if sestatus 2>/dev/null | grep "Current mode" | grep -q "enforcing"; then
+					if [[ "$port" != 1194 ]]; then
+						semanage port -d -t openvpn_port_t -p "$protocol" "$port"
+					fi
+					if [[ -n "$tcp_port" && "$tcp_port" != 1194 ]]; then
+						semanage port -d -t openvpn_port_t -p tcp "$tcp_port"
+					fi
 				fi
 				systemctl disable --now openvpn-server@server.service
 				rm -f /etc/systemd/system/openvpn-server@server.service.d/disable-limitnproc.conf
+				if [[ -n "$tcp_port" ]]; then
+					systemctl disable --now openvpn-server@server-tcp.service
+					rm -f /etc/systemd/system/openvpn-server@server-tcp.service.d/disable-limitnproc.conf
+				fi
 				rm -f /etc/sysctl.d/99-openvpn-forward.conf
 				if [[ "$os" = "debian" || "$os" = "ubuntu" ]]; then
 					rm -rf /etc/openvpn/server
@@ -578,6 +712,123 @@ else
 			exit
 		;;
 		4)
+			if [[ -e /etc/openvpn/server/server-tcp.conf ]]; then
+				echo
+				echo "The TCP fallback is already enabled."
+				exit
+			fi
+			if ! grep -q '^proto udp' /etc/openvpn/server/server.conf; then
+				echo
+				echo "The TCP fallback is only available when OpenVPN uses UDP."
+				exit
+			fi
+			echo
+			echo "What TCP port should the fallback listen on?"
+			read -p "Port [443]: " tcp_port
+			[[ -z "$tcp_port" ]] && tcp_port="443"
+			until [[ "$tcp_port" =~ ^[1-9][0-9]*$ && "$tcp_port" -le 65535 ]] && ! ss -Hltn "sport = :$tcp_port" | grep -q .; do
+				if [[ "$tcp_port" =~ ^[1-9][0-9]*$ && "$tcp_port" -le 65535 ]]; then
+					echo "TCP port $tcp_port is already in use."
+				else
+					echo "$tcp_port: invalid port."
+				fi
+				read -p "Port [443]: " tcp_port
+				[[ -z "$tcp_port" ]] && tcp_port="443"
+			done
+			ip=$(grep '^local ' /etc/openvpn/server/server.conf | cut -d " " -f 2)
+			# The TCP fallback instance shares the PKI and settings with the main one, but
+			# needs its own port, subnets and pool file
+			sed -e "s/^port .*/port $tcp_port/" \
+				-e 's/^proto .*/proto tcp/' \
+				-e 's/^server 10\.8\.0\.0 /server 10.9.0.0 /' \
+				-e 's/^server-ipv6 fddd:1194:1194:1194::/server-ipv6 fddd:1194:1194:1195::/' \
+				-e 's/^ifconfig-pool-persist .*/ifconfig-pool-persist ipp-tcp.txt/' \
+				-e '/^explicit-exit-notify/d' \
+				/etc/openvpn/server/server.conf > /etc/openvpn/server/server-tcp.conf
+			# If running inside a container, disable LimitNPROC to prevent conflicts
+			if systemd-detect-virt -cq; then
+				mkdir /etc/systemd/system/openvpn-server@server-tcp.service.d/ 2>/dev/null
+				echo "[Service]
+LimitNPROC=infinity" > /etc/systemd/system/openvpn-server@server-tcp.service.d/disable-limitnproc.conf
+			fi
+			if systemctl is-active --quiet firewalld.service; then
+				# Using both permanent and not permanent rules to avoid a firewalld reload.
+				firewall-cmd --add-port="$tcp_port"/tcp
+				firewall-cmd --zone=trusted --add-source=10.9.0.0/24
+				firewall-cmd --permanent --add-port="$tcp_port"/tcp
+				firewall-cmd --permanent --zone=trusted --add-source=10.9.0.0/24
+				firewall-cmd --direct --add-rule ipv4 nat POSTROUTING 0 -s 10.9.0.0/24 ! -d 10.9.0.0/24 -j SNAT --to "$ip"
+				firewall-cmd --permanent --direct --add-rule ipv4 nat POSTROUTING 0 -s 10.9.0.0/24 ! -d 10.9.0.0/24 -j SNAT --to "$ip"
+				if grep -qs "server-ipv6" /etc/openvpn/server/server.conf; then
+					ip6=$(firewall-cmd --direct --get-rules ipv6 nat POSTROUTING | grep '\-s fddd:1194:1194:1194::/64 '"'"'!'"'"' -d fddd:1194:1194:1194::/64' | grep -oE '[^ ]+$')
+					firewall-cmd --zone=trusted --add-source=fddd:1194:1194:1195::/64
+					firewall-cmd --permanent --zone=trusted --add-source=fddd:1194:1194:1195::/64
+					firewall-cmd --direct --add-rule ipv6 nat POSTROUTING 0 -s fddd:1194:1194:1195::/64 ! -d fddd:1194:1194:1195::/64 -j SNAT --to "$ip6"
+					firewall-cmd --permanent --direct --add-rule ipv6 nat POSTROUTING 0 -s fddd:1194:1194:1195::/64 ! -d fddd:1194:1194:1195::/64 -j SNAT --to "$ip6"
+				fi
+			else
+				# Reuse the iptables binaries chosen during installation (iptables-legacy in OVZ)
+				iptables_path=$(grep -m 1 'POSTROUTING -s 10.8.0.0/24 ' /etc/systemd/system/openvpn-iptables.service | cut -d '=' -f 2 | cut -d ' ' -f 1)
+				# Stop the service before editing it, so that ExecStop removes exactly the
+				# rules that are currently applied
+				systemctl stop openvpn-iptables.service
+				# Strip the end of the unit, add the new rules and restore it
+				sed -i '/^RemainAfterExit=yes/,$d' /etc/systemd/system/openvpn-iptables.service
+				echo "ExecStart=$iptables_path -w 5 -t nat -A POSTROUTING -s 10.9.0.0/24 ! -d 10.9.0.0/24 -j SNAT --to $ip
+ExecStart=$iptables_path -w 5 -I INPUT -p tcp --dport $tcp_port -j ACCEPT
+ExecStart=$iptables_path -w 5 -I FORWARD -s 10.9.0.0/24 -j ACCEPT
+ExecStop=$iptables_path -w 5 -t nat -D POSTROUTING -s 10.9.0.0/24 ! -d 10.9.0.0/24 -j SNAT --to $ip
+ExecStop=$iptables_path -w 5 -D INPUT -p tcp --dport $tcp_port -j ACCEPT
+ExecStop=$iptables_path -w 5 -D FORWARD -s 10.9.0.0/24 -j ACCEPT" >> /etc/systemd/system/openvpn-iptables.service
+				if grep -qs "server-ipv6" /etc/openvpn/server/server.conf; then
+					ip6tables_path=$(grep -m 1 'POSTROUTING -s fddd:1194:1194:1194::/64 ' /etc/systemd/system/openvpn-iptables.service | cut -d '=' -f 2 | cut -d ' ' -f 1)
+					ip6=$(grep -m 1 'POSTROUTING -s fddd:1194:1194:1194::/64 ' /etc/systemd/system/openvpn-iptables.service | grep -oE '[^ ]+$')
+					echo "ExecStart=$ip6tables_path -w 5 -t nat -A POSTROUTING -s fddd:1194:1194:1195::/64 ! -d fddd:1194:1194:1195::/64 -j SNAT --to $ip6
+ExecStart=$ip6tables_path -w 5 -I FORWARD -s fddd:1194:1194:1195::/64 -j ACCEPT
+ExecStop=$ip6tables_path -w 5 -t nat -D POSTROUTING -s fddd:1194:1194:1195::/64 ! -d fddd:1194:1194:1195::/64 -j SNAT --to $ip6
+ExecStop=$ip6tables_path -w 5 -D FORWARD -s fddd:1194:1194:1195::/64 -j ACCEPT" >> /etc/systemd/system/openvpn-iptables.service
+				fi
+				echo "RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target" >> /etc/systemd/system/openvpn-iptables.service
+				systemctl daemon-reload
+				systemctl start openvpn-iptables.service
+			fi
+			# If SELinux is enabled and a custom port was selected, we need this
+			if sestatus 2>/dev/null | grep "Current mode" | grep -q "enforcing" && [[ "$tcp_port" != 1194 ]]; then
+				# Install semanage if not already present
+				if ! hash semanage 2>/dev/null; then
+					dnf install -y policycoreutils-python-utils
+				fi
+				# Ports already defined in the policy (e.g. 443 as http_port_t) need -m instead of -a
+				semanage port -a -t openvpn_port_t -p tcp "$tcp_port" 2>/dev/null || semanage port -m -t openvpn_port_t -p tcp "$tcp_port"
+			fi
+			# Add the TCP remote after the UDP one, using the same public address
+			remote_host=$(grep -m 1 '^remote ' /etc/openvpn/server/client-common.txt | cut -d " " -f 2)
+			echo "remote $remote_host $tcp_port tcp" >> /etc/openvpn/server/client-common.txt
+			# Templates from older installs lack these. Without server-poll-timeout, clients
+			# wait 120 seconds for the UDP server before moving on to TCP
+			grep -q '^server-poll-timeout ' /etc/openvpn/server/client-common.txt || echo "server-poll-timeout 10" >> /etc/openvpn/server/client-common.txt
+			grep -q '^connect-retry ' /etc/openvpn/server/client-common.txt || echo "connect-retry 2 30" >> /etc/openvpn/server/client-common.txt
+			systemctl enable --now openvpn-server@server-tcp.service
+			echo
+			echo "TCP fallback enabled on port $tcp_port."
+			echo
+			# Existing .ovpn files keep working over UDP, but need to be rebuilt to use the fallback
+			echo "Rebuilding the configuration of existing clients:"
+			for client in $(tail -n +2 /etc/openvpn/server/easy-rsa/pki/index.txt | grep "^V" | cut -d '=' -f 2); do
+				if [[ -e /etc/openvpn/server/easy-rsa/pki/inline/private/"$client".inline ]]; then
+					grep -vh '^#' /etc/openvpn/server/client-common.txt /etc/openvpn/server/easy-rsa/pki/inline/private/"$client".inline > "$script_dir"/"$client".ovpn
+					chmod 600 "$script_dir"/"$client".ovpn
+					echo "   $script_dir/$client.ovpn"
+				else
+					echo "   $client: inline file not found, add \"remote $remote_host $tcp_port tcp\" to its .ovpn manually"
+				fi
+			done
+			echo "Distribute the updated files to the clients."
+			exit
+		;;
+		5)
 			exit
 		;;
 	esac
