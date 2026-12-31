@@ -6,96 +6,176 @@
 
 
 # Detect Debian users running the script with "sh" instead of bash
-if readlink /proc/$$/exe | grep -q "dash"; then
+if [ -z "${BASH_VERSION:-}" ]; then
 	echo 'This installer needs to be run with "bash", not "sh".'
-	exit
+	exit 1
 fi
 
-# Discard stdin. Needed when running from a one-liner which includes a newline
-read -N 999999 -t 0.001
+die() {
+	echo "Error: $*" >&2
+	exit 1
+}
 
-# Detect OS
-# $os_version variables aren't always in use, but are kept here for convenience
-if grep -qs "ubuntu" /etc/os-release; then
-	os="ubuntu"
-	os_version=$(grep 'VERSION_ID' /etc/os-release | cut -d '"' -f 2 | tr -d '.')
-	group_name="nogroup"
-elif [[ -e /etc/debian_version ]]; then
-	os="debian"
-	os_version=$(grep -oE '[0-9]+' /etc/debian_version | head -1)
-	group_name="nogroup"
-elif [[ -e /etc/almalinux-release || -e /etc/rocky-release || -e /etc/centos-release ]]; then
-	os="centos"
-	os_version=$(grep -shoE '[0-9]+' /etc/almalinux-release /etc/rocky-release /etc/centos-release | head -1)
-	group_name="nobody"
-elif [[ -e /etc/fedora-release ]]; then
-	os="fedora"
-	os_version=$(grep -oE '[0-9]+' /etc/fedora-release | head -1)
-	group_name="nobody"
-else
-	echo "This installer seems to be running on an unsupported distribution.
-Supported distros are Ubuntu, Debian, AlmaLinux, Rocky Linux, CentOS and Fedora."
-	exit
-fi
+valid_ipv4() {
+	local octet
+	[[ $1 =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ ]] || return 1
+	local IFS=.
+	for octet in $1; do
+		((octet < 256)) || return 1
+	done
+}
 
-if [[ "$os" == "ubuntu" && "$os_version" -lt 2204 ]]; then
-	echo "Ubuntu 22.04 or higher is required to use this installer.
-This version of Ubuntu is too old and unsupported."
-	exit
-fi
+valid_host() {
+	[[ $1 =~ ^[0-9.]+$ ]] && { valid_ipv4 "$1"; return; }
+	[[ ${#1} -le 253 && $1 =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$ ]]
+}
 
-if [[ "$os" == "debian" ]]; then
-	if grep -q '/sid' /etc/debian_version; then
-		echo "Debian Testing and Debian Unstable are unsupported by this installer."
-		exit
+valid_client() {
+	[[ $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$ && $1 != server && $1 != ca ]]
+}
+
+# Only extract an archive whose digest matches the pinned upstream release.
+install_easyrsa() (
+	local url='https://github.com/OpenVPN/easy-rsa/releases/download/v3.2.7/EasyRSA-3.2.7.tgz'
+	local sha='308743bc9fe871b902d47dbe98d749daff3a05b27531684f02625ce7208d4598'
+	local archive
+	archive=$(mktemp) || exit 1
+	trap 'rm -f -- "$archive"' EXIT
+	if command -v curl >/dev/null; then
+		curl --proto '=https' --proto-redir '=https' --connect-timeout 15 -m 180 -fsSL "$url" -o "$archive"
+	else
+		wget --https-only -T 30 -t 2 -O "$archive" "$url"
 	fi
-	if [[ "$os_version" -lt 11 ]]; then
-		echo "Debian 11 or higher is required to use this installer.
-This version of Debian is too old and unsupported."
-		exit
-	fi
-fi
+	printf '%s  %s\n' "$sha" "$archive" | sha256sum -c - || die 'Easy-RSA checksum mismatch'
+	mkdir -m 700 "$1"
+	tar -xzf "$archive" -C "$1" --strip-components 1 --no-same-owner
+	[[ -x "$1/easyrsa" ]] || die 'Missing Easy-RSA executable'
+)
 
-if [[ "$os" == "centos" && "$os_version" -lt 9 ]]; then
-	os_name=$(sed 's/ release.*//' /etc/almalinux-release /etc/rocky-release /etc/centos-release 2>/dev/null | head -1)
-	echo "$os_name 9 or higher is required to use this installer.
-This version of $os_name is too old and unsupported."
-	exit
-fi
-
-# Detect environments where $PATH does not include the sbin directories
-if ! grep -q sbin <<< "$PATH"; then
-	echo '$PATH does not include sbin. Try using "su -" instead of "su".'
-	exit
-fi
-
-if [[ "$EUID" -ne 0 ]]; then
-	echo "This installer needs to be run with superuser privileges."
-	exit
-fi
-
-if [[ ! -e /dev/net/tun ]] || ! ( exec 7<>/dev/net/tun ) 2>/dev/null; then
-	echo "The system does not have the TUN device available.
-TUN needs to be enabled before running this installer."
-	exit
-fi
-
-# Store the absolute path of the directory where the script is located
-script_dir="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
-
-if [[ ! -e /etc/openvpn/server/server.conf ]]; then
-	# Detect some Debian minimal setups where neither wget nor curl are installed
-	if ! hash wget 2>/dev/null && ! hash curl 2>/dev/null; then
-		echo "Wget is required to use this installer."
-		read -n1 -r -p "Press any key to install Wget and continue..."
-		if [[ "$os" == "debian" || "$os" == "ubuntu" ]]; then
-			apt-get update
-			apt-get install -y wget
-		else
-			dnf install -y wget
+# Publish by rename. Never follow an existing profile symlink or expose a partial file.
+export_client() (
+	local name=$1 dest=$2 base=$3 tmp part
+	valid_client "$name" || die 'Unsafe client name'
+	umask 077
+	install -d -m 700 "$dest"
+	tmp=$(mktemp "$dest/.profile.XXXXXXXX")
+	trap 'rm -f -- "$tmp"' EXIT
+	grep -vh '^#' "$base/client-common.txt" "$base/easy-rsa/pki/inline/private/$name.inline" > "$tmp"
+	for part in ca cert key tls-crypt; do
+		if ! grep -Fxq "<$part>" "$tmp" || ! grep -Fxq "</$part>" "$tmp"; then
+			die "Missing $part in profile"
 		fi
+	done
+	mv -fT "$tmp" "$dest/$name.ovpn"
+)
+
+# Run from the PKI directory. Lightsail exports require a separate passphrase.
+issue_client() {
+	local passfile="$profile_dir/$client.pass"
+	if grep -qx 'dev tun8' /etc/openvpn/server/server.conf; then
+		install -d -m 700 "$profile_dir"
+		(umask 077; set -C; openssl rand -hex 16 > "$passfile")
+		./easyrsa --batch --days=365 --passout="file:$passfile" build-client-full "$client"
+		grep -Fxq -- '-----BEGIN ENCRYPTED PRIVATE KEY-----' "pki/inline/private/$client.inline" || die 'Client key encryption failed'
+		echo "Keep the client key passphrase separate. Read it locally on the server from $passfile"
+	else
+		./easyrsa --batch --days=365 build-client-full "$client" nopass
 	fi
-	clear
+	export_client "$client" "$profile_dir" /etc/openvpn/server
+}
+
+publish_crl() (
+	local tmp
+	openssl crl -in pki/crl.pem -noout -verify -CAfile pki/ca.crt
+	tmp=$(mktemp "$1/.crl.XXXXXXXX")
+	trap 'rm -f -- "$tmp"' EXIT
+	# OpenVPN re-reads this after dropping privileges. Only root can replace it.
+	install -m 644 pki/crl.pem "$tmp"
+	mv -fT "$tmp" "$1/crl.pem"
+)
+
+lightsail_settings() {
+	[[ $os == ubuntu && $os_version == 2404 ]] || die 'Lightsail mode requires Ubuntu 24.04'
+	public_ip=$1
+	client=$2
+	valid_ipv4 "$public_ip" || die 'Invalid public IPv4 address'
+	valid_client "$client" || die 'Invalid client name'
+	[[ ! -e /etc/openvpn/server/server.conf && ! -e /etc/openvpn/server/server-tcp.conf &&
+	   ! -e /etc/systemd/system/openvpn-iptables.service ]] || die 'Refusing to overwrite an existing installation'
+	if systemctl is-active --quiet firewalld.service; then
+		die 'Lightsail mode requires iptables without firewalld'
+	fi
+	protocol=udp
+	port=1194
+	tcp_port=443
+	dns=3
+	ip6=''
+	local route sockets dev subnet routes
+	route=$(ip -4 route get 1.1.1.1)
+	ip=$(awk 'NR==1 {for(i=1;i<NF;i++) if($i=="src") print $(i+1)}' <<< "$route")
+	wan=$(awk 'NR==1 {for(i=1;i<NF;i++) if($i=="dev") print $(i+1)}' <<< "$route")
+	valid_ipv4 "$ip" && [[ $wan =~ ^[[:alnum:]_.-]+$ ]] || die 'Cannot identify the default IPv4 interface'
+	sockets=$(ss -Hlun "sport = :$port")
+	sockets+=$(ss -Hltn "sport = :$tcp_port")
+	[[ -z $sockets ]] || die 'UDP 1194 or TCP 443 already in use'
+	for dev in tun8 tun9; do
+		if ip link show "$dev" >/dev/null 2>&1; then die "$dev already in use"; fi
+	done
+	for subnet in 10.8.0.0/24 10.9.0.0/24; do
+		routes=$(ip -4 route show match "$subnet")
+		routes+=$'\n'"$(ip -4 route show root "$subnet")"
+		if grep -qvE '^(default |$)' <<< "$routes"; then die "Existing route overlaps $subnet"; fi
+	done
+}
+
+# -I inserts at the front, so install the catch-all drops before exceptions.
+lightsail_firewall() {
+	local v4=$1 v6=$2 action op dev subnet proto listen dest
+	echo '[Unit]
+Description=Isolate OpenVPN clients from the host, cloud metadata and private networks
+Wants=network-online.target
+After=network-online.target
+Before=openvpn-server@server.service openvpn-server@server-tcp.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes'
+	for action in ExecStart ExecStopPost; do
+		if [[ $action == ExecStart ]]; then
+			op=-I
+		else
+			op=-D
+			# Continue cleaning up if startup failed partway through.
+			v4="-$1"
+			v6="-$2"
+		fi
+		for dev in tun8 tun9; do
+			if [[ $dev == tun8 ]]; then
+				subnet=10.8.0.0/24; proto=udp; listen=$port
+			else
+				subnet=10.9.0.0/24; proto=tcp; listen=$tcp_port
+			fi
+			cat <<RULES
+$action=$v4 -w 5 $op INPUT -i $wan -d $ip -p $proto --dport $listen -j ACCEPT
+$action=$v4 -w 5 $op INPUT -i $dev -j DROP
+$action=$v6 -w 5 $op INPUT -i $dev -j DROP
+$action=$v6 -w 5 $op FORWARD -i $dev -j DROP
+$action=$v4 -w 5 $op FORWARD -i $dev -j DROP
+$action=$v4 -w 5 $op FORWARD -o $dev -j DROP
+$action=$v4 -w 5 $op FORWARD -i $wan -o $dev -d $subnet -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+$action=$v4 -w 5 $op FORWARD -i $dev -o $wan -s $subnet -j ACCEPT
+$action=$v4 -w 5 -t nat $op POSTROUTING -o $wan -s $subnet -j SNAT --to-source $ip
+RULES
+			for dest in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/3 "$public_ip"; do
+				echo "$action=$v4 -w 5 $op FORWARD -i $dev -d $dest -j DROP"
+			done
+		done
+	done
+	echo '[Install]
+WantedBy=multi-user.target'
+}
+
+interactive_settings() {
+	clear || true
 	echo 'Welcome to this OpenVPN road warrior installer!'
 	# If system has a single IPv4, it is selected automatically. Else, ask the user
 	if [[ $(ip -4 addr | grep inet | grep -vEc '127(\.[0-9]{1,3}){3}') -eq 1 ]]; then
@@ -105,27 +185,22 @@ if [[ ! -e /etc/openvpn/server/server.conf ]]; then
 		echo
 		echo "Which IPv4 address should be used?"
 		ip -4 addr | grep inet | grep -vE '127(\.[0-9]{1,3}){3}' | cut -d '/' -f 1 | grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}' | nl -s ') '
-		read -p "IPv4 address [1]: " ip_number
+		read -r -p "IPv4 address [1]: " ip_number
 		until [[ -z "$ip_number" || "$ip_number" =~ ^[1-9][0-9]*$ && "$ip_number" -le "$number_of_ip" ]]; do
 			echo "$ip_number: invalid selection."
-			read -p "IPv4 address [1]: " ip_number
+			read -r -p "IPv4 address [1]: " ip_number
 		done
 		[[ -z "$ip_number" ]] && ip_number="1"
 		ip=$(ip -4 addr | grep inet | grep -vE '127(\.[0-9]{1,3}){3}' | cut -d '/' -f 1 | grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}' | sed -n "$ip_number"p)
 	fi
 	# If $ip is a private or CGNAT (100.64.0.0/10) IP address, the server must be behind NAT
-	if echo "$ip" | grep -qE '^(10\.|172\.1[6789]\.|172\.2[0-9]\.|172\.3[01]\.|192\.168|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.)'; then
+	if grep -qE '^(10\.|172\.1[6789]\.|172\.2[0-9]\.|172\.3[01]\.|192\.168|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.)' <<< "$ip"; then
 		echo
 		echo "This server is behind NAT. What is the public IPv4 address or hostname?"
-		# Get public IP and sanitize with grep
-		get_public_ip=$(grep -m 1 -oE '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' <<< "$(wget -T 10 -t 1 -4qO- "http://ip1.dynupdate.no-ip.com/" || curl -m 10 -4Ls "http://ip1.dynupdate.no-ip.com/")")
-		read -p "Public IPv4 address / hostname [$get_public_ip]: " public_ip
-		# If the checkip service is unavailable and user didn't provide input, ask again
-		until [[ -n "$get_public_ip" || -n "$public_ip" ]]; do
-			echo "Invalid input."
-			read -p "Public IPv4 address / hostname: " public_ip
+		read -r -p 'Public IPv4 address / hostname: ' public_ip
+		until valid_host "$public_ip"; do
+			read -r -p 'Invalid IPv4 address / hostname, try again: ' public_ip
 		done
-		[[ -z "$public_ip" ]] && public_ip="$get_public_ip"
 	fi
 	# If system has a single IPv6, it is selected automatically
 	if [[ $(ip -6 addr | grep -c 'inet6 [23]') -eq 1 ]]; then
@@ -137,10 +212,10 @@ if [[ ! -e /etc/openvpn/server/server.conf ]]; then
 		echo
 		echo "Which IPv6 address should be used?"
 		ip -6 addr | grep 'inet6 [23]' | cut -d '/' -f 1 | grep -oE '([0-9a-fA-F]{0,4}:){1,7}[0-9a-fA-F]{0,4}' | nl -s ') '
-		read -p "IPv6 address [1]: " ip6_number
+		read -r -p "IPv6 address [1]: " ip6_number
 		until [[ -z "$ip6_number" || "$ip6_number" =~ ^[1-9][0-9]*$ && "$ip6_number" -le "$number_of_ip6" ]]; do
 			echo "$ip6_number: invalid selection."
-			read -p "IPv6 address [1]: " ip6_number
+			read -r -p "IPv6 address [1]: " ip6_number
 		done
 		[[ -z "$ip6_number" ]] && ip6_number="1"
 		ip6=$(ip -6 addr | grep 'inet6 [23]' | cut -d '/' -f 1 | grep -oE '([0-9a-fA-F]{0,4}:){1,7}[0-9a-fA-F]{0,4}' | sed -n "$ip6_number"p)
@@ -149,10 +224,10 @@ if [[ ! -e /etc/openvpn/server/server.conf ]]; then
 	echo "Which protocol should OpenVPN use?"
 	echo "   1) UDP (recommended)"
 	echo "   2) TCP"
-	read -p "Protocol [1]: " protocol
+	read -r -p "Protocol [1]: " protocol
 	until [[ -z "$protocol" || "$protocol" =~ ^[12]$ ]]; do
 		echo "$protocol: invalid selection."
-		read -p "Protocol [1]: " protocol
+		read -r -p "Protocol [1]: " protocol
 	done
 	case "$protocol" in
 		1|"") 
@@ -164,10 +239,10 @@ if [[ ! -e /etc/openvpn/server/server.conf ]]; then
 	esac
 	echo
 	echo "What port should OpenVPN listen on?"
-	read -p "Port [1194]: " port
+	read -r -p "Port [1194]: " port
 	until [[ -z "$port" || "$port" =~ ^[1-9][0-9]*$ && "$port" -le 65535 ]]; do
 		echo "$port: invalid port."
-		read -p "Port [1194]: " port
+		read -r -p "Port [1194]: " port
 	done
 	[[ -z "$port" ]] && port="1194"
 	# UDP is often throttled or blocked on restrictive networks. A second OpenVPN
@@ -176,23 +251,23 @@ if [[ ! -e /etc/openvpn/server/server.conf ]]; then
 		echo
 		echo "Enable a TCP fallback for networks where UDP is throttled or blocked?"
 		echo "Clients will switch to it automatically when UDP fails."
-		read -p "TCP fallback [Y/n]: " tcp_fallback
+		read -r -p "TCP fallback [Y/n]: " tcp_fallback
 		until [[ "$tcp_fallback" =~ ^[yYnN]?$ ]]; do
 			echo "$tcp_fallback: invalid selection."
-			read -p "TCP fallback [Y/n]: " tcp_fallback
+			read -r -p "TCP fallback [Y/n]: " tcp_fallback
 		done
 		if [[ ! "$tcp_fallback" =~ ^[nN]$ ]]; then
 			echo
 			echo "What TCP port should the fallback listen on?"
-			read -p "Port [443]: " tcp_port
+			read -r -p "Port [443]: " tcp_port
 			[[ -z "$tcp_port" ]] && tcp_port="443"
-			until [[ "$tcp_port" =~ ^[1-9][0-9]*$ && "$tcp_port" -le 65535 ]] && ! ss -Hltn "sport = :$tcp_port" | grep -q .; do
+			until [[ "$tcp_port" =~ ^[1-9][0-9]*$ && "$tcp_port" -le 65535 ]] && [[ -z $(ss -Hltn "sport = :$tcp_port") ]]; do
 				if [[ "$tcp_port" =~ ^[1-9][0-9]*$ && "$tcp_port" -le 65535 ]]; then
 					echo "TCP port $tcp_port is already in use."
 				else
 					echo "$tcp_port: invalid port."
 				fi
-				read -p "Port [443]: " tcp_port
+				read -r -p "Port [443]: " tcp_port
 				[[ -z "$tcp_port" ]] && tcp_port="443"
 			done
 		fi
@@ -200,10 +275,10 @@ if [[ ! -e /etc/openvpn/server/server.conf ]]; then
 	echo
 	# Obtain the system resolvers. Loopback addresses (systemd-resolved, dnsmasq,
 	# unbound...) are skipped because they are unreachable from the clients
-	system_dns=$(grep -s '^nameserver' /etc/resolv.conf | grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}' | grep -v '^127\.')
+	system_dns=$(grep -s '^nameserver' /etc/resolv.conf | grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}' | grep -v '^127\.' || true)
 	# Needed for systems running systemd-resolved
 	if [[ -z "$system_dns" && -e /run/systemd/resolve/resolv.conf ]]; then
-		system_dns=$(grep '^nameserver' /run/systemd/resolve/resolv.conf | grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}' | grep -v '^127\.')
+		system_dns=$(grep '^nameserver' /run/systemd/resolve/resolv.conf | grep -oE '[0-9]{1,3}(\.[0-9]{1,3}){3}' | grep -v '^127\.' || true)
 	fi
 	echo "Select a DNS server for the clients:"
 	echo "   1) Default system resolvers"
@@ -214,26 +289,26 @@ if [[ ! -e /etc/openvpn/server/server.conf ]]; then
 	echo "   6) Gcore"
 	echo "   7) AdGuard"
 	echo "   8) Specify custom resolvers"
-	read -p "DNS server [1]: " dns
+	read -r -p "DNS server [1]: " dns
 	until [[ ( -z "$dns" || "$dns" =~ ^[1-8]$ ) && ( -n "$system_dns" || "$dns" =~ ^[2-8]$ ) ]]; do
 		if [[ -z "$dns" || "$dns" = "1" ]]; then
 			echo "No usable system resolvers were found. Select another option."
 		else
 			echo "$dns: invalid selection."
 		fi
-		read -p "DNS server [1]: " dns
+		read -r -p "DNS server [1]: " dns
 	done
 	# If the user selected custom resolvers, we deal with that here
 	if [[ "$dns" = "8" ]]; then
 		echo
 		until [[ -n "$custom_dns" ]]; do
 			echo "Enter DNS servers (one or more IPv4 addresses, separated by commas or spaces):"
-			read -p "DNS servers: " dns_input
+			read -r -p "DNS servers: " dns_input
 			# Convert comma delimited to space delimited
 			dns_input=$(echo "$dns_input" | tr ',' ' ')
 			# Validate and build custom DNS IP list
 			for dns_ip in $dns_input; do
-				if [[ "$dns_ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+				if valid_ipv4 "$dns_ip"; then
 					if [[ -z "$custom_dns" ]]; then
 						custom_dns="$dns_ip"
 					else
@@ -248,87 +323,158 @@ if [[ ! -e /etc/openvpn/server/server.conf ]]; then
 	fi
 	echo
 	echo "Enter a name for the first client:"
-	read -p "Name [client]: " unsanitized_client
-	# Allow a limited set of characters to avoid conflicts
-	client=$(sed 's/[^0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-]/_/g' <<< "$unsanitized_client")
-	[[ -z "$client" ]] && client="client"
+	read -r -p "Name [client]: " client
+	client=${client:-client}
+	until valid_client "$client"; do
+		read -r -p "Invalid client name, try again: " client
+	done
+}
+
+# Sourcing defines helpers for tests and never changes the host.
+[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
+set -eo pipefail
+umask 077
+unset ip6 public_ip tcp_port custom_dns
+firewall=()
+lightsail=false
+profile_dir=/root/openvpn-clients
+
+# Detect OS
+# $os_version variables aren't always in use, but are kept here for convenience
+if grep -qs "ubuntu" /etc/os-release; then
+	os="ubuntu"
+	os_version=$(grep 'VERSION_ID' /etc/os-release | cut -d '"' -f 2 | tr -d '.')
+	group_name="nogroup"
+elif [[ -e /etc/debian_version ]]; then
+	os="debian"
+	os_version=$(grep -oE '[0-9]+' /etc/debian_version | head -1)
+	group_name="nogroup"
+elif [[ -e /etc/almalinux-release || -e /etc/rocky-release || -e /etc/centos-release ]]; then
+	os="centos"
+	os_version=$(awk -F'[ .]' '/release/ {for (i=1;i<=NF;i++) if ($i=="release") {print $(i+1); exit}}' /etc/redhat-release)
+	group_name="nobody"
+elif [[ -e /etc/fedora-release ]]; then
+	os="fedora"
+	os_version=$(grep -oE '[0-9]+' /etc/fedora-release | head -1)
+	group_name="nobody"
+else
+	echo "This installer seems to be running on an unsupported distribution.
+Supported distros are Ubuntu, Debian, AlmaLinux, Rocky Linux, CentOS and Fedora."
+	exit 1
+fi
+
+if [[ "$os" == "ubuntu" && "$os_version" -lt 2204 ]]; then
+	echo "Ubuntu 22.04 or higher is required to use this installer.
+This version of Ubuntu is too old and unsupported."
+	exit 1
+fi
+
+if [[ "$os" == "debian" ]]; then
+	if grep -q '/sid' /etc/debian_version; then
+		echo "Debian Testing and Debian Unstable are unsupported by this installer."
+		exit 1
+	fi
+	if [[ "$os_version" -lt 11 ]]; then
+		echo "Debian 11 or higher is required to use this installer.
+This version of Debian is too old and unsupported."
+		exit 1
+	fi
+fi
+
+if [[ "$os" == "centos" && "$os_version" -lt 9 ]]; then
+	os_name=$(sed 's/ release.*//' /etc/redhat-release)
+	echo "$os_name 9 or higher is required to use this installer.
+This version of $os_name is too old and unsupported."
+	exit 1
+fi
+
+# Detect environments where $PATH does not include the sbin directories
+if ! grep -q sbin <<< "$PATH"; then
+	echo 'PATH does not include sbin. Try using "su -" instead of "su".'
+	exit 1
+fi
+
+if [[ "$EUID" -ne 0 ]]; then
+	echo "This installer needs to be run with superuser privileges."
+	exit 1
+fi
+
+if [[ ! -e /dev/net/tun ]] || ! ( exec 7<>/dev/net/tun ) 2>/dev/null; then
+	echo "The system does not have the TUN device available.
+TUN needs to be enabled before running this installer."
+	exit 1
+fi
+
+exec 9>/run/openvpn-install.lock
+flock -n 9 || die 'Another installation or PKI operation is in progress'
+if (( $# )); then
+	[[ $# == 3 && $1 == --lightsail ]] || die 'Usage: openvpn-install.sh [--lightsail PUBLIC_IPV4 CLIENT]'
+	lightsail=true
+	lightsail_settings "$2" "$3"
+fi
+
+if [[ ! -e /etc/openvpn/server/server.conf ]]; then
+	[[ ! -e /etc/openvpn/server/easy-rsa && ! -e /etc/openvpn/server/ca.crt ]] || die 'Existing PKI detected. Inspect before reinstalling.'
+	# Detect some Debian minimal setups where neither wget nor curl are installed
+	downloader=()
+	if ! hash wget 2>/dev/null && ! hash curl 2>/dev/null; then downloader=(curl); fi
+	if ! "$lightsail"; then
+		interactive_settings
+	fi
 	echo
 	echo "OpenVPN installation is ready to begin."
 	# Install a firewall if firewalld or iptables are not already available
 	if ! systemctl is-active --quiet firewalld.service && ! hash iptables 2>/dev/null; then
 		if [[ "$os" == "centos" || "$os" == "fedora" ]]; then
-			firewall="firewalld"
+			firewall=(firewalld)
 			# We don't want to silently enable firewalld, so we give a subtle warning
 			# If the user continues, firewalld will be installed and enabled during setup
 			echo "firewalld, which is required to manage routing tables, will also be installed."
 		elif [[ "$os" == "debian" || "$os" == "ubuntu" ]]; then
 			# iptables is way less invasive than firewalld so no warning is given
-			firewall="iptables"
+			firewall=(iptables)
 		fi
 	fi
-	read -n1 -r -p "Press any key to continue..."
+	if ! "$lightsail"; then read -n1 -r -p "Press any key to continue..."; fi
 	# If running inside a container, disable LimitNPROC to prevent conflicts
 	if systemd-detect-virt -cq; then
-		mkdir /etc/systemd/system/openvpn-server@server.service.d/ 2>/dev/null
+		mkdir -p /etc/systemd/system/openvpn-server@server.service.d/ 2>/dev/null
 		echo "[Service]
 LimitNPROC=infinity" > /etc/systemd/system/openvpn-server@server.service.d/disable-limitnproc.conf
 		if [[ -n "$tcp_port" ]]; then
-			mkdir /etc/systemd/system/openvpn-server@server-tcp.service.d/ 2>/dev/null
+			mkdir -p /etc/systemd/system/openvpn-server@server-tcp.service.d/ 2>/dev/null
 			cp /etc/systemd/system/openvpn-server@server.service.d/disable-limitnproc.conf /etc/systemd/system/openvpn-server@server-tcp.service.d/
 		fi
 	fi
 	if [[ "$os" = "debian" || "$os" = "ubuntu" ]]; then
+		if "$lightsail"; then export DEBIAN_FRONTEND=noninteractive; fi
 		apt-get update
-		apt-get install -y --no-install-recommends openvpn openssl ca-certificates $firewall
+		apt-get install -y --no-install-recommends openvpn openssl ca-certificates tar "${firewall[@]}" "${downloader[@]}"
 	elif [[ "$os" = "centos" ]]; then
 		dnf install -y epel-release
-		dnf install -y openvpn openssl ca-certificates tar $firewall
+		dnf install -y openvpn openssl ca-certificates tar "${firewall[@]}" "${downloader[@]}"
 	else
 		# Else, OS must be Fedora
-		dnf install -y openvpn openssl ca-certificates tar $firewall
+		dnf install -y openvpn openssl ca-certificates tar "${firewall[@]}" "${downloader[@]}"
 	fi
 	# If firewalld was just installed, enable it
-	if [[ "$firewall" == "firewalld" ]]; then
+	if [[ ${firewall[0]} == firewalld ]]; then
 		systemctl enable --now firewalld.service
 	fi
-	# Get easy-rsa
-	easy_rsa_url='https://github.com/OpenVPN/easy-rsa/releases/download/v3.2.7/EasyRSA-3.2.7.tgz'
-	mkdir -p /etc/openvpn/server/easy-rsa/
-	if ! { wget -T 30 -t 1 -qO- "$easy_rsa_url" 2>/dev/null || curl --connect-timeout 30 -m 300 -sfL "$easy_rsa_url" ; } | tar xz -C /etc/openvpn/server/easy-rsa/ --strip-components 1 || [[ ! -x /etc/openvpn/server/easy-rsa/easyrsa ]]; then
-		rm -rf /etc/openvpn/server/easy-rsa/
-		echo
-		echo "Failed to download easy-rsa from $easy_rsa_url"
-		echo "Check the network connection of this server and run the installer again."
-		exit 1
-	fi
-	chown -R root:root /etc/openvpn/server/easy-rsa/
-	cd /etc/openvpn/server/easy-rsa/
+	# The parent must also be traversable when the package was installed with umask 077.
+	chmod o+x /etc/openvpn
+	install -d -m 711 /etc/openvpn/server
+	install_easyrsa /etc/openvpn/server/easy-rsa
+	cd /etc/openvpn/server/easy-rsa/ || exit 1
 	# Create the PKI, set up the CA and create TLS key
-	./easyrsa --batch init-pki
+	EASYRSA_ALGO=ec ./easyrsa --batch init-pki
 	./easyrsa --batch build-ca nopass
 	./easyrsa gen-tls-crypt-key
-	# Create the DH parameters file using the predefined ffdhe2048 group
-	echo '-----BEGIN DH PARAMETERS-----
-MIIBCAKCAQEA//////////+t+FRYortKmq/cViAnPTzx2LnFg84tNpWp4TZBFGQz
-+8yTnc4kmz75fS/jY2MMddj2gbICrsRhetPfHtXV/WVhJDP1H18GbtCFY2VVPe0a
-87VXE15/V8k1mE8McODmi3fipona8+/och3xWKE2rec1MKzKT0g6eXq8CrGCsyT7
-YdEIqUuyyOP7uWrat2DX9GgdT0Kj3jlN9K5W7edjcrsZCwenyO4KbXCeAvzhzffi
-7MA0BM0oNC9hkXL+nOmFg/+OTxIy7vKBg8P+OxtMb61zO7X8vC7CIAXFjvGDfRaD
-ssbzSibBsu/6iGtCOGEoXJf//////////wIBAg==
------END DH PARAMETERS-----' > /etc/openvpn/server/dh.pem
-	# Make easy-rsa aware of our external DH file (prevents a warning)
-	ln -s /etc/openvpn/server/dh.pem pki/dh.pem
-	# Create certificates and CRL
-	./easyrsa --batch --days=3650 build-server-full server nopass
-	./easyrsa --batch --days=3650 build-client-full "$client" nopass
+	./easyrsa --batch --days=1825 build-server-full server nopass
 	./easyrsa --batch --days=3650 gen-crl
-	# Move the stuff we need
-	cp pki/ca.crt pki/private/ca.key pki/issued/server.crt pki/private/server.key pki/crl.pem /etc/openvpn/server
-	cp pki/private/easyrsa-tls.key /etc/openvpn/server/tc.key
-	# CRL is read with each client connection, while OpenVPN is dropped to nobody
-	chown nobody:"$group_name" /etc/openvpn/server/crl.pem
-	# Without +x in the directory, OpenVPN can't run a stat() on the CRL file
-	chmod o+x /etc/openvpn/server/
+	install -m 600 pki/ca.crt pki/issued/server.crt pki/private/server.key /etc/openvpn/server/
+	install -m 600 pki/private/easyrsa-tls.key /etc/openvpn/server/tc.key
+	publish_crl /etc/openvpn/server
 	# Generate server.conf
 	echo "local $ip
 port $port
@@ -337,13 +483,23 @@ dev tun
 ca ca.crt
 cert server.crt
 key server.key
-dh dh.pem
+dh none
+tls-version-min 1.2
+remote-cert-tls client
+data-ciphers AES-256-GCM:AES-128-GCM
+allow-compression no
 auth SHA512
 tls-crypt tc.key
 topology subnet
 server 10.8.0.0 255.255.255.0" > /etc/openvpn/server/server.conf
 	# IPv6
-	if [[ -z "$ip6" ]]; then
+	if "$lightsail"; then
+		# Keep IPv6 inside the tunnel and answer it as unreachable on this IPv4 exit.
+		sed -i 's/^dev tun$/dev tun8/' /etc/openvpn/server/server.conf
+		echo 'server-ipv6 fddd:1194:1194:1194::/64
+block-ipv6
+push "redirect-gateway def1 ipv6 bypass-dhcp"' >> /etc/openvpn/server/server.conf
+	elif [[ -z "$ip6" ]]; then
 		echo 'push "redirect-gateway def1 bypass-dhcp"' >> /etc/openvpn/server/server.conf
 	else
 		echo 'server-ipv6 fddd:1194:1194:1194::/64' >> /etc/openvpn/server/server.conf
@@ -391,15 +547,15 @@ server 10.8.0.0 255.255.255.0" > /etc/openvpn/server/server.conf
 	# Clients detect a dead link (and fall back to TCP, if enabled) after 60 seconds
 	# mssfix avoids stalls on paths with a reduced MTU (PPPoE, mobile networks...)
 	echo "keepalive 10 60
-mssfix 1360
 user nobody
 group $group_name
 persist-key
 persist-tun
 verb 3
-crl-verify crl.pem" >> /etc/openvpn/server/server.conf
+crl-verify /etc/openvpn/server/crl.pem" >> /etc/openvpn/server/server.conf
 	if [[ "$protocol" = "udp" ]]; then
-		echo "explicit-exit-notify" >> /etc/openvpn/server/server.conf
+		echo "mssfix 1360
+explicit-exit-notify" >> /etc/openvpn/server/server.conf
 	fi
 	# The TCP fallback instance shares the PKI and settings with the main one, but
 	# needs its own port, subnets and pool file
@@ -409,7 +565,7 @@ crl-verify crl.pem" >> /etc/openvpn/server/server.conf
 			-e 's/^server 10\.8\.0\.0 /server 10.9.0.0 /' \
 			-e 's/^server-ipv6 fddd:1194:1194:1194::/server-ipv6 fddd:1194:1194:1195::/' \
 			-e 's/^ifconfig-pool-persist .*/ifconfig-pool-persist ipp-tcp.txt/' \
-			-e '/^explicit-exit-notify/d' \
+			-e 's/^dev tun8$/dev tun9/' -e '/^mssfix /d' -e '/^explicit-exit-notify/d' \
 			/etc/openvpn/server/server.conf > /etc/openvpn/server/server-tcp.conf
 	fi
 	# Enable net.ipv4.ip_forward for the system
@@ -422,7 +578,20 @@ crl-verify crl.pem" >> /etc/openvpn/server/server.conf
 		# Enable without waiting for a reboot or service restart
 		echo 1 > /proc/sys/net/ipv6/conf/all/forwarding
 	fi
-	if systemctl is-active --quiet firewalld.service; then
+	if "$lightsail"; then
+		iptables_path=$(command -v iptables)
+		ip6tables_path=$(command -v ip6tables)
+		lightsail_firewall "$iptables_path" "$ip6tables_path" > /etc/systemd/system/openvpn-iptables.service
+		for instance in server server-tcp; do
+			dropin=/etc/systemd/system/openvpn-server@$instance.service.d
+			mkdir -p "$dropin"
+			echo '[Unit]
+BindsTo=openvpn-iptables.service
+After=openvpn-iptables.service' > "$dropin/10-vpn-firewall.conf"
+		done
+		systemctl daemon-reload
+		systemctl enable --now openvpn-iptables.service
+	elif systemctl is-active --quiet firewalld.service; then
 		# Using both permanent and not permanent rules to avoid a firewalld
 		# reload.
 		# We don't use --add-service=openvpn because that would only work with
@@ -460,7 +629,7 @@ crl-verify crl.pem" >> /etc/openvpn/server/server.conf
 		ip6tables_path=$(command -v ip6tables)
 		# nf_tables is not available as standard in OVZ kernels. So use iptables-legacy
 		# if we are in OVZ, with a nf_tables backend and iptables-legacy is available.
-		if [[ $(systemd-detect-virt) == "openvz" ]] && readlink -f "$(command -v iptables)" | grep -q "nft" && hash iptables-legacy 2>/dev/null; then
+		if [[ $(systemd-detect-virt) == "openvz" ]] && [[ $(readlink -f "$(command -v iptables)") == *nft* ]] && hash iptables-legacy 2>/dev/null; then
 			iptables_path=$(command -v iptables-legacy)
 			ip6tables_path=$(command -v ip6tables-legacy)
 		fi
@@ -505,7 +674,7 @@ WantedBy=multi-user.target" >> /etc/systemd/system/openvpn-iptables.service
 		systemctl enable --now openvpn-iptables.service
 	fi
 	# If SELinux is enabled and a custom port was selected, we need this
-	if sestatus 2>/dev/null | grep "Current mode" | grep -q "enforcing" && [[ "$port" != 1194 || -n "$tcp_port" && "$tcp_port" != 1194 ]]; then
+	if grep -q "Current mode.*enforcing" < <(sestatus 2>/dev/null) && [[ "$port" != 1194 || -n "$tcp_port" && "$tcp_port" != 1194 ]]; then
 		# Install semanage if not already present
 		if ! hash semanage 2>/dev/null; then
 				dnf install -y policycoreutils-python-utils
@@ -536,6 +705,10 @@ nobind
 persist-key
 persist-tun
 remote-cert-tls server
+verify-x509-name server name
+auth-nocache
+tls-version-min 1.2
+mssfix 1360
 auth SHA512
 ignore-unknown-option block-outside-dns
 verb 3" >> /etc/openvpn/server/client-common.txt
@@ -544,17 +717,16 @@ verb 3" >> /etc/openvpn/server/client-common.txt
 	if [[ -n "$tcp_port" ]]; then
 		systemctl enable --now openvpn-server@server-tcp.service
 	fi
-	# Build the $client.ovpn file, stripping comments from easy-rsa in the process
-	# The file contains the client's private key, so keep it private
-	grep -vh '^#' /etc/openvpn/server/client-common.txt /etc/openvpn/server/easy-rsa/pki/inline/private/"$client".inline > "$script_dir"/"$client".ovpn
-	chmod 600 "$script_dir"/"$client".ovpn
+	systemctl is-active --quiet openvpn-server@server.service
+	if [[ -n $tcp_port ]]; then systemctl is-active --quiet openvpn-server@server-tcp.service; fi
+	issue_client
 	echo
 	echo "Finished!"
 	echo
-	echo "The client configuration is available in:" "$script_dir"/"$client.ovpn"
+	echo "The client configuration is available in:" "$profile_dir"/"$client.ovpn"
 	echo "New clients can be added by running this script again."
 else
-	clear
+	clear || true
 	echo "OpenVPN is already installed."
 	echo
 	echo "Select an option:"
@@ -563,36 +735,29 @@ else
 	echo "   3) Remove OpenVPN"
 	echo "   4) Enable TCP fallback"
 	echo "   5) Exit"
-	read -p "Option: " option
+	read -r -p "Option: " option
 	until [[ "$option" =~ ^[1-5]$ ]]; do
 		echo "$option: invalid selection."
-		read -p "Option: " option
+		read -r -p "Option: " option
 	done
 	case "$option" in
 		1)
 			echo
 			echo "Provide a name for the client:"
-			read -p "Name: " unsanitized_client
-			client=$(sed 's/[^0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-]/_/g' <<< "$unsanitized_client")
-			while [[ -z "$client" || -e /etc/openvpn/server/easy-rsa/pki/issued/"$client".crt ]]; do
-				echo "$client: invalid name."
-				read -p "Name: " unsanitized_client
-				client=$(sed 's/[^0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-]/_/g' <<< "$unsanitized_client")
+			read -r -p "Name: " client
+			while ! valid_client "$client" || [[ -e /etc/openvpn/server/easy-rsa/pki/issued/"$client".crt ]]; do
+				read -r -p "Invalid or existing name, try again: " client
 			done
-			cd /etc/openvpn/server/easy-rsa/
-			./easyrsa --batch --days=3650 build-client-full "$client" nopass
-			# Build the $client.ovpn file, stripping comments from easy-rsa in the process
-			# The file contains the client's private key, so keep it private
-			grep -vh '^#' /etc/openvpn/server/client-common.txt /etc/openvpn/server/easy-rsa/pki/inline/private/"$client".inline > "$script_dir"/"$client".ovpn
-			chmod 600 "$script_dir"/"$client".ovpn
+			cd /etc/openvpn/server/easy-rsa/ || exit 1
+			issue_client
 			echo
-			echo "$client added. Configuration available in:" "$script_dir"/"$client.ovpn"
+			echo "$client added. Configuration available in:" "$profile_dir"/"$client.ovpn"
 			exit
 		;;
 		2)
 			# This option could be documented a bit better and maybe even be simplified
 			# ...but what can I say, I want some sleep too
-			number_of_clients=$(tail -n +2 /etc/openvpn/server/easy-rsa/pki/index.txt | grep -c "^V")
+			number_of_clients=$(awk 'NR>1 && /^V/{n++} END{print n+0}' /etc/openvpn/server/easy-rsa/pki/index.txt)
 			if [[ "$number_of_clients" = 0 ]]; then
 				echo
 				echo "There are no existing clients!"
@@ -601,31 +766,30 @@ else
 			echo
 			echo "Select the client to revoke:"
 			tail -n +2 /etc/openvpn/server/easy-rsa/pki/index.txt | grep "^V" | cut -d '=' -f 2 | nl -s ') '
-			read -p "Client: " client_number
+			read -r -p "Client: " client_number
 			until [[ "$client_number" =~ ^[1-9][0-9]*$ && "$client_number" -le "$number_of_clients" ]]; do
 				echo "$client_number: invalid selection."
-				read -p "Client: " client_number
+				read -r -p "Client: " client_number
 			done
 			client=$(tail -n +2 /etc/openvpn/server/easy-rsa/pki/index.txt | grep "^V" | cut -d '=' -f 2 | sed -n "$client_number"p)
 			echo
-			read -p "Confirm $client revocation? [y/N]: " revoke
+			read -r -p "Confirm $client revocation? [y/N]: " revoke
 			until [[ "$revoke" =~ ^[yYnN]*$ ]]; do
 				echo "$revoke: invalid selection."
-				read -p "Confirm $client revocation? [y/N]: " revoke
+				read -r -p "Confirm $client revocation? [y/N]: " revoke
 			done
 			if [[ "$revoke" =~ ^[yY]$ ]]; then
-				cd /etc/openvpn/server/easy-rsa/
+				[[ $client =~ ^[a-zA-Z0-9_-]+$ && $client != server && $client != ca ]] || die 'Invalid certificate name'
+				cd /etc/openvpn/server/easy-rsa/ || exit 1
 				./easyrsa --batch revoke "$client"
 				./easyrsa --batch --days=3650 gen-crl
-				rm -f /etc/openvpn/server/crl.pem
+				publish_crl /etc/openvpn/server
 				rm -f /etc/openvpn/server/easy-rsa/pki/reqs/"$client".req
 				rm -f /etc/openvpn/server/easy-rsa/pki/private/"$client".key
 				# These also contain the private key of the revoked client
 				rm -f /etc/openvpn/server/easy-rsa/pki/inline/private/"$client".inline
-				rm -f "$script_dir"/"$client".ovpn
-				cp /etc/openvpn/server/easy-rsa/pki/crl.pem /etc/openvpn/server/crl.pem
-				# CRL is read with each client connection, when OpenVPN is dropped to nobody
-				chown nobody:"$group_name" /etc/openvpn/server/crl.pem
+				rm -f "$profile_dir"/"$client".ovpn
+				rm -f "$profile_dir/$client.pass" "$profile_dir/$client.cn.ovpn" "$profile_dir/$client.apps.ovpn"
 				echo
 				echo "$client revoked!"
 			else
@@ -636,16 +800,16 @@ else
 		;;
 		3)
 			echo
-			read -p "Confirm OpenVPN removal? [y/N]: " remove
+			read -r -p "Confirm OpenVPN removal? [y/N]: " remove
 			until [[ "$remove" =~ ^[yYnN]*$ ]]; do
 				echo "$remove: invalid selection."
-				read -p "Confirm OpenVPN removal? [y/N]: " remove
+				read -r -p "Confirm OpenVPN removal? [y/N]: " remove
 			done
 			if [[ "$remove" =~ ^[yY]$ ]]; then
 				port=$(grep '^port ' /etc/openvpn/server/server.conf | cut -d " " -f 2)
 				protocol=$(grep '^proto ' /etc/openvpn/server/server.conf | cut -d " " -f 2)
 				# Port of the TCP fallback, if it was enabled
-				tcp_port=$(grep -s '^port ' /etc/openvpn/server/server-tcp.conf | cut -d " " -f 2)
+				tcp_port=$(grep -s '^port ' /etc/openvpn/server/server-tcp.conf | cut -d " " -f 2 || true)
 				if systemctl is-active --quiet firewalld.service; then
 					ip=$(firewall-cmd --direct --get-rules ipv4 nat POSTROUTING | grep '\-s 10.8.0.0/24 '"'"'!'"'"' -d 10.8.0.0/24' | grep -oE '[^ ]+$')
 					# Using both permanent and not permanent rules to avoid a firewalld reload.
@@ -680,7 +844,7 @@ else
 					systemctl disable --now openvpn-iptables.service
 					rm -f /etc/systemd/system/openvpn-iptables.service
 				fi
-				if sestatus 2>/dev/null | grep "Current mode" | grep -q "enforcing"; then
+				if grep -q "Current mode.*enforcing" < <(sestatus 2>/dev/null); then
 					if [[ "$port" != 1194 ]]; then
 						semanage port -d -t openvpn_port_t -p "$protocol" "$port"
 					fi
@@ -694,6 +858,8 @@ else
 					systemctl disable --now openvpn-server@server-tcp.service
 					rm -f /etc/systemd/system/openvpn-server@server-tcp.service.d/disable-limitnproc.conf
 				fi
+				rm -f /etc/systemd/system/openvpn-server@{server,server-tcp}.service.d/10-vpn-firewall.conf
+				systemctl daemon-reload
 				rm -f /etc/sysctl.d/99-openvpn-forward.conf
 				if [[ "$os" = "debian" || "$os" = "ubuntu" ]]; then
 					rm -rf /etc/openvpn/server
@@ -724,15 +890,15 @@ else
 			fi
 			echo
 			echo "What TCP port should the fallback listen on?"
-			read -p "Port [443]: " tcp_port
+			read -r -p "Port [443]: " tcp_port
 			[[ -z "$tcp_port" ]] && tcp_port="443"
-			until [[ "$tcp_port" =~ ^[1-9][0-9]*$ && "$tcp_port" -le 65535 ]] && ! ss -Hltn "sport = :$tcp_port" | grep -q .; do
+			until [[ "$tcp_port" =~ ^[1-9][0-9]*$ && "$tcp_port" -le 65535 ]] && [[ -z $(ss -Hltn "sport = :$tcp_port") ]]; do
 				if [[ "$tcp_port" =~ ^[1-9][0-9]*$ && "$tcp_port" -le 65535 ]]; then
 					echo "TCP port $tcp_port is already in use."
 				else
 					echo "$tcp_port: invalid port."
 				fi
-				read -p "Port [443]: " tcp_port
+				read -r -p "Port [443]: " tcp_port
 				[[ -z "$tcp_port" ]] && tcp_port="443"
 			done
 			ip=$(grep '^local ' /etc/openvpn/server/server.conf | cut -d " " -f 2)
@@ -743,11 +909,11 @@ else
 				-e 's/^server 10\.8\.0\.0 /server 10.9.0.0 /' \
 				-e 's/^server-ipv6 fddd:1194:1194:1194::/server-ipv6 fddd:1194:1194:1195::/' \
 				-e 's/^ifconfig-pool-persist .*/ifconfig-pool-persist ipp-tcp.txt/' \
-				-e '/^explicit-exit-notify/d' \
+				-e 's/^dev tun8$/dev tun9/' -e '/^mssfix /d' -e '/^explicit-exit-notify/d' \
 				/etc/openvpn/server/server.conf > /etc/openvpn/server/server-tcp.conf
 			# If running inside a container, disable LimitNPROC to prevent conflicts
 			if systemd-detect-virt -cq; then
-				mkdir /etc/systemd/system/openvpn-server@server-tcp.service.d/ 2>/dev/null
+				mkdir -p /etc/systemd/system/openvpn-server@server-tcp.service.d/ 2>/dev/null
 				echo "[Service]
 LimitNPROC=infinity" > /etc/systemd/system/openvpn-server@server-tcp.service.d/disable-limitnproc.conf
 			fi
@@ -795,7 +961,7 @@ WantedBy=multi-user.target" >> /etc/systemd/system/openvpn-iptables.service
 				systemctl start openvpn-iptables.service
 			fi
 			# If SELinux is enabled and a custom port was selected, we need this
-			if sestatus 2>/dev/null | grep "Current mode" | grep -q "enforcing" && [[ "$tcp_port" != 1194 ]]; then
+			if grep -q "Current mode.*enforcing" < <(sestatus 2>/dev/null) && [[ "$tcp_port" != 1194 ]]; then
 				# Install semanage if not already present
 				if ! hash semanage 2>/dev/null; then
 					dnf install -y policycoreutils-python-utils
@@ -818,9 +984,8 @@ WantedBy=multi-user.target" >> /etc/systemd/system/openvpn-iptables.service
 			echo "Rebuilding the configuration of existing clients:"
 			for client in $(tail -n +2 /etc/openvpn/server/easy-rsa/pki/index.txt | grep "^V" | cut -d '=' -f 2); do
 				if [[ -e /etc/openvpn/server/easy-rsa/pki/inline/private/"$client".inline ]]; then
-					grep -vh '^#' /etc/openvpn/server/client-common.txt /etc/openvpn/server/easy-rsa/pki/inline/private/"$client".inline > "$script_dir"/"$client".ovpn
-					chmod 600 "$script_dir"/"$client".ovpn
-					echo "   $script_dir/$client.ovpn"
+					export_client "$client" "$profile_dir" /etc/openvpn/server
+					echo "   $profile_dir/$client.ovpn"
 				else
 					echo "   $client: inline file not found, add \"remote $remote_host $tcp_port tcp\" to its .ovpn manually"
 				fi

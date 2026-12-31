@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.ovpn
+*.key
+*.pass
+*.p12
+*.pem
+*.inline
+*.cms
+pki/
